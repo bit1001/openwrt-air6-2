@@ -53,12 +53,12 @@ jobs:
           LINUX_DIR="/tmp/kwork/linux-6.18.51"
 
           # Copy OpenWrt generic + mediatek kernel overlay files in exact quilt.mk order
+          # (Note: target/linux/mediatek/dts is NOT copied before patches-6.18 because
+          # 969-arm64-dts-mediatek-add-mt6990-soc.patch creates mt6990.dtsi!)
           [ -d target/linux/generic/files ] && cp -fpR target/linux/generic/files/. "$LINUX_DIR/"
           [ -d target/linux/generic/files-6.18 ] && cp -fpR target/linux/generic/files-6.18/. "$LINUX_DIR/"
           [ -d target/linux/mediatek/files ] && cp -fpR target/linux/mediatek/files/. "$LINUX_DIR/"
           [ -d target/linux/mediatek/files-6.18 ] && cp -fpR target/linux/mediatek/files-6.18/. "$LINUX_DIR/"
-          mkdir -p "$LINUX_DIR/arch/arm64/boot/dts/mediatek"
-          [ -d target/linux/mediatek/dts ] && cp -fpR target/linux/mediatek/dts/. "$LINUX_DIR/arch/arm64/boot/dts/mediatek/"
           find "$LINUX_DIR/" -name '*.rej' -o -name '*.orig' | xargs -r rm -f
 
           # Apply OpenWrt generic & mediatek 6.18 patch series in exact order
