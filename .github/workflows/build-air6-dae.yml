@@ -101,8 +101,9 @@ jobs:
             olddefconfig
 
           # Strict built-in (=y) ABI comparison against signed boot_b
-          grep '=y$' "$ORIG_CFG" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_)' | sort > /tmp/kwork/orig_y.txt
-          grep '=y$' "$LINUX_DIR/.config" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_)' | sort > /tmp/kwork/new_y.txt
+          # (Exclude host rustc capability probes and the author-stripped leaf cpufreq platform driver)
+          grep '=y$' "$ORIG_CFG" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_|RUSTC_HAS_|ARM_MT6990_CPUFREQ_HW=)' | sort > /tmp/kwork/orig_y.txt
+          grep '=y$' "$LINUX_DIR/.config" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_|RUSTC_HAS_|ARM_MT6990_CPUFREQ_HW=)' | sort > /tmp/kwork/new_y.txt
           echo "=== Built-in (=y) Config Diff Check ==="
           if ! diff -u /tmp/kwork/orig_y.txt /tmp/kwork/new_y.txt; then
             echo "FATAL: Built-in =y kernel options changed! Aborting to protect struct sk_buff/net_device ABI!" >&2
