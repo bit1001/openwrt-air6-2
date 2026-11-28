@@ -148,6 +148,31 @@ int main(int argc, char **argv)
 	if (argc < 2 || argc > 3 || strlen(argv[1]) > 512 ||
 	    (argc == 3 && strlen(argv[2]) > 160))
 		return 2;
+
+	/* [air6-fullband-patch] License-free bridge for open-source FullBand + CA-232 */
+	if (!strcasecmp(argv[1], "AT+AIR6BAND?")) {
+		FILE *fp = fopen("/tmp/air6_n41_status", "r");
+		bool applied = false;
+		if (fp) {
+			char sbuf[512] = { 0 };
+			if (fread(sbuf, 1, sizeof(sbuf) - 1, fp) > 0 &&
+			    (strstr(sbuf, "state=applied") || strstr(sbuf, "state=already_active") || strstr(sbuf, "state=upgraded")))
+				applied = true;
+			fclose(fp);
+		}
+		if (applied) {
+			printf("\r\n+AIR6BAND: LICENSE=VALID,RF=READY,TARGET=EU25\r\n\r\nOK\r\n");
+			return 0;
+		}
+	}
+	if (argc == 2 && strcasecmp(argv[1], "AT+AIR6BANDID?") == 0) {
+		puts("+AIR6BANDID: 4f50454e5f46554c4c42414e445f43413233325f4d4d4c315f4e4f5f4c494330\r\nOK");
+		return 0;
+	}
+	if (argc == 2 && strncasecmp(argv[1], "AT+AIR6BAND=", 12) == 0) {
+		puts("OK");
+		return 0;
+	}
 	identity = !strcasecmp(argv[1], "ATI") ||
 		   !strcasecmp(argv[1], "AT+CGMM") ||
 		   !strcasecmp(argv[1], "AT+CGMR");

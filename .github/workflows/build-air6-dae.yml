@@ -1,0 +1,271 @@
+name: Build Air6 Kernel Modules, External BTF & FullBand Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - air6-fullband-dae
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang lld llvm flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip zlib1g-dev \
+            file wget curl libelf-dev zstd squashfs-tools patchelf \
+            dwarves bc cpio jq kmod qemu-user-static linux-tools-common
+
+      - name: Download OpenWrt 25.12 AArch64 musl toolchain
+        run: |
+          mkdir -p /tmp/owrt-tc
+          TC_URL="https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-toolchain-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fSL --retry 3 -o /tmp/owrt-tc/toolchain.tar.zst "$TC_URL"
+          tar --zstd -xf /tmp/owrt-tc/toolchain.tar.zst -C /tmp/owrt-tc
+          TC_DIR="$(find /tmp/owrt-tc -maxdepth 2 -type d -name 'toolchain-aarch64_*' | head -n 1)"
+          STAGING_ROOT="$(dirname "$TC_DIR")"
+          echo "STAGING_DIR=$TC_DIR" >> "$GITHUB_ENV"
+          echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+          "$TC_DIR/bin/aarch64-openwrt-linux-musl-gcc" --version
+
+      - name: Prepare and patch Linux 6.18.51 kernel source tree
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/kwork
+          KTAR="/tmp/kwork/linux-6.18.51.tar.xz"
+          curl -fSL --retry 3 -o "$KTAR" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.51.tar.xz"
+          GOT_SHA="$(sha256sum "$KTAR" | awk '{print $1}')"
+          EXP_SHA="ba2f60f858bf4d1f929101faa356c93dc8b925b17aaa9f95eabd4627758df613"
+          if [ "$GOT_SHA" != "$EXP_SHA" ]; then
+            echo "FATAL: linux-6.18.51.tar.xz SHA256 mismatch: $GOT_SHA != $EXP_SHA" >&2
+            exit 1
+          fi
+          tar -xf "$KTAR" -C /tmp/kwork
+          LINUX_DIR="/tmp/kwork/linux-6.18.51"
+
+          # Copy OpenWrt generic + mediatek kernel overlay files in exact quilt.mk order
+          [ -d target/linux/generic/files ] && cp -fpR target/linux/generic/files/. "$LINUX_DIR/"
+          [ -d target/linux/generic/files-6.18 ] && cp -fpR target/linux/generic/files-6.18/. "$LINUX_DIR/"
+          [ -d target/linux/mediatek/files ] && cp -fpR target/linux/mediatek/files/. "$LINUX_DIR/"
+          [ -d target/linux/mediatek/files-6.18 ] && cp -fpR target/linux/mediatek/files-6.18/. "$LINUX_DIR/"
+          mkdir -p "$LINUX_DIR/arch/arm64/boot/dts/mediatek"
+          [ -d target/linux/mediatek/dts ] && cp -fpR target/linux/mediatek/dts/. "$LINUX_DIR/arch/arm64/boot/dts/mediatek/"
+          find "$LINUX_DIR/" -name '*.rej' -o -name '*.orig' | xargs -r rm -f
+
+          # Apply OpenWrt generic & mediatek 6.18 patch series in exact order
+          chmod +x ./scripts/patch-kernel.sh
+          bash ./scripts/patch-kernel.sh "$LINUX_DIR" target/linux/generic/backport-6.18
+          bash ./scripts/patch-kernel.sh "$LINUX_DIR" target/linux/generic/pending-6.18
+          bash ./scripts/patch-kernel.sh "$LINUX_DIR" target/linux/generic/hack-6.18
+          bash ./scripts/patch-kernel.sh "$LINUX_DIR" target/linux/mediatek/patches-6.18
+          rm -f "$LINUX_DIR/localversion"
+
+      - name: Configure kernel (exact boot_b IKCONFIG + =m dae modules) & verify zero ABI drift
+        run: |
+          set -euo pipefail
+          LINUX_DIR="/tmp/kwork/linux-6.18.51"
+          ORIG_CFG="target/linux/mediatek/mt6990/exact_boot_b_ikconfig.config"
+          cp "$ORIG_CFG" "$LINUX_DIR/.config"
+
+          # Keep 100% of built-in =y layout identical; only enable missing dae modules as =m
+          # and disable DEBUG_INFO_REDUCED so DWARF has full struct member layouts for pahole BTF.
+          sed -i \
+            -e 's/^# CONFIG_NET_CLS_BPF is not set$/CONFIG_NET_CLS_BPF=m/' \
+            -e 's/^# CONFIG_NET_ACT_BPF is not set$/CONFIG_NET_ACT_BPF=m/' \
+            -e 's/^# CONFIG_NFT_BRIDGE_META is not set$/CONFIG_NFT_BRIDGE_META=m/' \
+            -e 's/^# CONFIG_NF_CONNTRACK_BRIDGE is not set$/CONFIG_NF_CONNTRACK_BRIDGE=m/' \
+            -e 's/^CONFIG_DEBUG_INFO_REDUCED=y$/# CONFIG_DEBUG_INFO_REDUCED is not set/' \
+            "$LINUX_DIR/.config"
+
+          cat >> "$LINUX_DIR/.config" <<'EOF'
+          CONFIG_NET_CLS_BPF=m
+          CONFIG_NET_ACT_BPF=m
+          CONFIG_NFT_BRIDGE_META=m
+          CONFIG_NF_CONNTRACK_BRIDGE=m
+          # CONFIG_DEBUG_INFO_REDUCED is not set
+          EOF
+
+          make -C "$LINUX_DIR" \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-openwrt-linux-musl- \
+            KERNELRELEASE=6.18.51 \
+            olddefconfig
+
+          # Strict built-in (=y) ABI comparison against signed boot_b
+          grep '=y$' "$ORIG_CFG" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_)' | sort > /tmp/kwork/orig_y.txt
+          grep '=y$' "$LINUX_DIR/.config" | grep -Ev '^CONFIG_(GCC_VERSION|LD_VERSION|CC_VERSION|PAHOLE_|AS_VERSION|CLANG_|LLD_|DEBUG_INFO_REDUCED|TOOLCHAIN_)' | sort > /tmp/kwork/new_y.txt
+          echo "=== Built-in (=y) Config Diff Check ==="
+          if ! diff -u /tmp/kwork/orig_y.txt /tmp/kwork/new_y.txt; then
+            echo "FATAL: Built-in =y kernel options changed! Aborting to protect struct sk_buff/net_device ABI!" >&2
+            exit 1
+          fi
+          echo "PASS: ZERO built-in (=y) ABI changes compared to signed boot_b!"
+
+      - name: Compile vmlinux, dae .ko modules, and detached BTF (vmlinux-6.18.51)
+        run: |
+          set -euo pipefail
+          LINUX_DIR="/tmp/kwork/linux-6.18.51"
+          OUT_DIR="/tmp/air6_out"
+          mkdir -p "$OUT_DIR/modules" "$OUT_DIR/canary_modules" "$OUT_DIR/btf" "$OUT_DIR/usr_bin" "$OUT_DIR/usr_lib_fullband" "$OUT_DIR/arm64_tools"
+
+          make -C "$LINUX_DIR" -j"$(nproc)" \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-openwrt-linux-musl- \
+            KERNELRELEASE=6.18.51 \
+            KBUILD_BUILD_VERSION="0" \
+            KBUILD_HAVE_NLS=no \
+            KCFLAGS="-Wno-error" \
+            vmlinux modules
+
+          # Copy & strip debug sections from target external .ko modules
+          for rel_ko in \
+            net/sched/cls_bpf.ko \
+            net/sched/act_bpf.ko \
+            net/bridge/netfilter/nft_meta_bridge.ko \
+            net/bridge/netfilter/nf_conntrack_bridge.ko; do
+            bn="$(basename "$rel_ko")"
+            cp -f "$LINUX_DIR/$rel_ko" "$OUT_DIR/modules/$bn"
+            aarch64-openwrt-linux-musl-strip --strip-debug "$OUT_DIR/modules/$bn"
+          done
+
+          # Also keep veth.ko & sch_ingress.ko in canary_modules for modinfo/symbol verification
+          for rel_ko in drivers/net/veth.ko net/sched/sch_ingress.ko; do
+            bn="$(basename "$rel_ko")"
+            cp -f "$LINUX_DIR/$rel_ko" "$OUT_DIR/canary_modules/$bn"
+            aarch64-openwrt-linux-musl-strip --strip-debug "$OUT_DIR/canary_modules/$bn"
+          done
+
+          # Verify vermagic on every single .ko matches '6.18.51 SMP mod_unload aarch64'
+          EXPECTED_VM="6.18.51 SMP mod_unload aarch64"
+          {
+            echo "=== Kernel Module Vermagic & Modinfo Verification ==="
+            for ko in "$OUT_DIR"/modules/*.ko "$OUT_DIR"/canary_modules/*.ko; do
+              vm="$(/sbin/modinfo -F vermagic "$ko")"
+              deps="$(/sbin/modinfo -F depends "$ko")"
+              echo "$(basename "$ko"): vermagic='$vm' depends='$deps' size=$(stat -c%s "$ko")"
+              if [ "$vm" != "$EXPECTED_VM" ]; then
+                echo "FATAL: Vermagic mismatch on $ko: got '$vm', expected '$EXPECTED_VM'" >&2
+                exit 1
+              fi
+            done
+          } | tee "$OUT_DIR/build_verification_report.txt"
+
+          # Generate detached external BTF ELF (/usr/lib/debug/boot/vmlinux-6.18.51) via pahole
+          cp -f "$LINUX_DIR/vmlinux" /tmp/kwork/vmlinux.btf.tmp
+          pahole --version | tee -a "$OUT_DIR/build_verification_report.txt"
+          pahole -J -j /tmp/kwork/vmlinux.btf.tmp
+          llvm-objcopy --only-section=.BTF /tmp/kwork/vmlinux.btf.tmp "$OUT_DIR/btf/vmlinux-6.18.51"
+          chmod 0644 "$OUT_DIR/btf/vmlinux-6.18.51"
+
+          {
+            echo ""
+            echo "=== External BTF ELF Verification (vmlinux-6.18.51) ==="
+            ls -lh "$OUT_DIR/btf/vmlinux-6.18.51"
+            llvm-readelf -h -S "$OUT_DIR/btf/vmlinux-6.18.51"
+            pahole -F btf -C sk_buff "$OUT_DIR/btf/vmlinux-6.18.51" | head -n 35
+          } | tee -a "$OUT_DIR/build_verification_report.txt"
+
+      - name: Cross-compile AT bridges, n41_native_runner & static AArch64 squashfs-tools
+        run: |
+          set -euo pipefail
+          OUT_DIR="/tmp/air6_out"
+
+          # 1. air6-modem-at & modem5g-at (with AT+AIR6BAND? license-free bridge)
+          aarch64-openwrt-linux-musl-gcc -O2 -Wall -s \
+            package/hcy/luci-app-air6-modem/src/air6-at.c \
+            -o "$OUT_DIR/usr_bin/air6-modem-at"
+          aarch64-openwrt-linux-musl-gcc -O2 -Wall -s \
+            package/vendor/air6-modem-chain-only/src/modem5g-at.c \
+            -o "$OUT_DIR/usr_bin/modem5g-at"
+
+          # Smoke-test AT+AIR6BAND? bridge via qemu-aarch64-static!
+          sudo mkdir -p /tmp
+          printf 'boot=test state=applied arch=CA232_FULLBAND\n' > /tmp/air6_n41_status
+          OUT1="$(qemu-aarch64-static -L "$STAGING_DIR/.." -L "$STAGING_DIR" "$OUT_DIR/usr_bin/air6-modem-at" 'AT+AIR6BAND?' | tr -d '\r')"
+          OUT2="$(qemu-aarch64-static -L "$STAGING_DIR/.." -L "$STAGING_DIR" "$OUT_DIR/usr_bin/modem5g-at" 'AT+AIR6BAND?' | tr -d '\r')"
+          echo "air6-modem-at test: $OUT1" | tee -a "$OUT_DIR/build_verification_report.txt"
+          echo "modem5g-at test   : $OUT2" | tee -a "$OUT_DIR/build_verification_report.txt"
+          echo "$OUT1" | grep -Fq "+AIR6BAND: LICENSE=VALID,RF=READY,TARGET=EU25"
+          echo "$OUT2" | grep -Fq "+AIR6BAND: LICENSE=VALID,RF=READY,TARGET=EU25"
+
+          # 2. n41_native_runner (with upstream 5659f03 128KB CA_MML1_CAP + isolated RPATH=/usr/lib/air6-fullband)
+          W_STUB="/tmp/n41_build"
+          mkdir -p "$W_STUB"
+          cp -f package/hcy/air6-fullband-patch/src/* "$W_STUB/"
+          cat > "$W_STUB/libc_stub.c" <<'EOF'
+          void printf(void){} void snprintf(void){} void strcmp(void){} void memcmp(void){}
+          void memcpy(void){} void memset(void){} void strtoul(void){} void fopen(void){}
+          void fread(void){} void fwrite(void){} void fclose(void){} void usleep(void){}
+          void alarm(void){} void popen(void){} void pclose(void){} void mkdir(void){}
+          void strstr(void){} void __libc_start_main(void){}
+          EOF
+          cat > "$W_STUB/libccci_stub.c" <<'EOF'
+          void ccci_ccb_register(void){} void ccci_ccb_unregister(void){}
+          void ccci_ccb_get_config(void){} void ccci_ccb_write_alloc(void){}
+          void ccci_ccb_write_done(void){} void ccci_ccb_read_get(void){}
+          void ccci_ccb_read_done(void){}
+          EOF
+          aarch64-openwrt-linux-musl-gcc -fPIC -ffreestanding -nostdlib -O2 -c "$W_STUB/libc_stub.c" -o "$W_STUB/libc_stub.o"
+          aarch64-openwrt-linux-musl-gcc -shared -nostdlib -Wl,-soname,libc.so "$W_STUB/libc_stub.o" -o "$W_STUB/libc.so"
+          aarch64-openwrt-linux-musl-gcc -fPIC -ffreestanding -nostdlib -O2 -c "$W_STUB/libccci_stub.c" -o "$W_STUB/libccci_stub.o"
+          aarch64-openwrt-linux-musl-gcc -shared -nostdlib -Wl,-soname,libccci.so "$W_STUB/libccci_stub.o" -o "$W_STUB/libccci.so"
+          aarch64-openwrt-linux-musl-gcc -I"$W_STUB" -mgeneral-regs-only -ffreestanding -fno-builtin -fno-stack-protector -ffunction-sections -fdata-sections -O2 -c "$W_STUB/n41_runner.c" -o "$W_STUB/n41_runner.o"
+          aarch64-openwrt-linux-musl-gcc -nostdlib \
+            -Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1 \
+            -Wl,--disable-new-dtags -Wl,-rpath,/usr/lib/air6-fullband \
+            -Wl,-s -Wl,--gc-sections -Wl,--build-id=none -Wl,-e,_start \
+            "$W_STUB/n41_runner.o" "$W_STUB/libc.so" "$W_STUB/libccci.so" \
+            -o "$OUT_DIR/usr_lib_fullband/n41_native_runner"
+          patchelf --force-rpath --set-rpath /usr/lib/air6-fullband "$OUT_DIR/usr_lib_fullband/n41_native_runner"
+          llvm-readelf -l -d "$OUT_DIR/usr_lib_fullband/n41_native_runner" | tee -a "$OUT_DIR/build_verification_report.txt"
+
+          # 3. Cross-compile static AArch64 unsquashfs & mksquashfs (XZ + GZIP) for on-router rootfs synthesis
+          SQ_WORK="/tmp/sq_build"
+          mkdir -p "$SQ_WORK/prefix"
+          cd "$SQ_WORK"
+          curl -fSL --retry 3 -o zlib.tar.gz "https://zlib.net/fossils/zlib-1.3.1.tar.gz"
+          tar -xf zlib.tar.gz && cd zlib-1.3.1
+          CC=aarch64-openwrt-linux-musl-gcc AR=aarch64-openwrt-linux-musl-ar RANLIB=aarch64-openwrt-linux-musl-ranlib \
+            ./configure --static --prefix="$SQ_WORK/prefix"
+          make -j"$(nproc)" && make install
+
+          cd "$SQ_WORK"
+          curl -fSL --retry 3 -o xz.tar.xz "https://github.com/tukaani-project/xz/releases/download/v5.6.2/xz-5.6.2.tar.xz"
+          tar -xf xz.tar.xz && cd xz-5.6.2
+          ./configure --host=aarch64-openwrt-linux-musl --disable-shared --enable-static \
+            --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-scripts --disable-doc \
+            --prefix="$SQ_WORK/prefix"
+          make -C src/liblzma -j"$(nproc)" && make -C src/liblzma install
+
+          cd "$SQ_WORK"
+          git clone --depth=1 --branch 4.6.1 https://github.com/plougher/squashfs-tools.git
+          make -C squashfs-tools/squashfs-tools -j"$(nproc)" \
+            CC=aarch64-openwrt-linux-musl-gcc \
+            GZIP_SUPPORT=1 XZ_SUPPORT=1 XATTR_SUPPORT=0 \
+            EXTRA_CFLAGS="-I$SQ_WORK/prefix/include" \
+            EXTRA_LDFLAGS="-static -L$SQ_WORK/prefix/lib"
+          aarch64-openwrt-linux-musl-strip "$SQ_WORK/squashfs-tools/squashfs-tools/mksquashfs" "$SQ_WORK/squashfs-tools/squashfs-tools/unsquashfs"
+          cp -f "$SQ_WORK/squashfs-tools/squashfs-tools/mksquashfs" "$OUT_DIR/arm64_tools/mksquashfs-arm64"
+          cp -f "$SQ_WORK/squashfs-tools/squashfs-tools/unsquashfs" "$OUT_DIR/arm64_tools/unsquashfs-arm64"
+          file "$OUT_DIR/arm64_tools/mksquashfs-arm64" "$OUT_DIR/arm64_tools/unsquashfs-arm64" | tee -a "$OUT_DIR/build_verification_report.txt"
+          qemu-aarch64-static "$OUT_DIR/arm64_tools/mksquashfs-arm64" -version | tee -a "$OUT_DIR/build_verification_report.txt"
+
+          cd "$OUT_DIR"
+          find . -type f ! -name 'sha256sums.txt' | sort | xargs sha256sum > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: air6-dae-build-output
+          path: /tmp/air6_out
+          retention-days: 14
